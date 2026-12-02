@@ -401,7 +401,7 @@ const addRemark = async (req, res) => {
          VALUES ($1, $2, $3)
          RETURNING remark_id AS id, remark_text AS remark, remark_created_at AS created_at, remark_user_id AS user_id, remark_task_id AS task_id`,
         [id, req.user.user_id, text]);
-      await audit(client, req.user.user_id, 'REMARK', id, { remark_id: ins.rows[0].remark_id });
+      await audit(client, req.user.user_id, 'REMARK', id, { remark_id: ins.rows[0].id });
       return { remark: ins.rows[0], task: await fetchOne(client, id) };
     });
 
