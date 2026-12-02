@@ -126,4 +126,189 @@ const columns = [
 reply(req, res, 'task-status', columns, rows, { summary });
 } catch (e) { fail(res, e, 'Task Status Report Error:'); }
 };
-module.exports = { projectSummary, completedProjects, taskStatus };
+// =====================================================================
+// NEW REPORTS: by-domain, funders, monthly-activity, priority
+// =====================================================================
+const PROJECT_STATUSES = ['Planning', 'Ongoing', 'Completed'];
+const PRIORITIES = ['Low', 'Medium', 'High'];
+const IST_TODAY = "(NOW() AT TIME ZONE 'Asia/Kolkata')::date";
+
+// true only for a real calendar date written like 2026-01-31
+const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+  && !Number.isNaN(Date.parse(v)) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+
+// Reads ?status= ?priority= ?from= ?to= . Returns { error } or the cleaned values.
+// Pass statusList = null when the report has no status filter.
+const readFilters = (req, statusList) => {
+  const { status, priority, from, to } = req.query;
+  if (statusList && status !== undefined && !statusList.includes(status)) {
+    return { error: `status must be one of: ${statusList.join(', ')}` };
+  }
+  if (priority !== undefined && !PRIORITIES.includes(priority)) {
+    return { error: `priority must be one of: ${PRIORITIES.join(', ')}` };
+  }
+  if (from !== undefined && !isDate(from)) return { error: 'from must be a date like 2026-01-31' };
+  if (to !== undefined && !isDate(to)) return { error: 'to must be a date like 2026-01-31' };
+  if (from && to && from > to) return { error: 'from must not be after to' };
+  return { status: statusList ? status : undefined, priority, from, to };
+};
+
+// Shared by the Domain and Funder reports: one row per group, with project and task counts.
+// from / to filter on the project START date.
+const groupedProjects = async (req, res, groupExpr, groupLabel, fileName, errLabel) => {
+  try {
+    const f = readFilters(req, PROJECT_STATUSES);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+
+    const scope = projectScope(req.user, 1);
+    const params = [...scope.params];
+    let where = `p.pro_is_archived = false AND ${scope.sql}`;
+    if (f.status) { params.push(f.status); where += ` AND p.pro_status = $${params.length}`; }
+    if (f.from)   { params.push(f.from);   where += ` AND p.start_date >= $${params.length}`; }
+    if (f.to)     { params.push(f.to);     where += ` AND p.start_date <= $${params.length}`; }
+
+    const { rows } = await db.query(
+      `SELECT ${groupExpr} AS group_name,
+              COUNT(*)::int AS total_projects,
+              COUNT(*) FILTER (WHERE p.pro_status = 'Planning')::int  AS planning,
+              COUNT(*) FILTER (WHERE p.pro_status = 'Ongoing')::int   AS ongoing,
+              COUNT(*) FILTER (WHERE p.pro_status = 'Completed')::int AS completed,
+              COALESCE(SUM(tc.total_tasks), 0)::int     AS total_tasks,
+              COALESCE(SUM(tc.completed_tasks), 0)::int AS completed_tasks
+         FROM projects p
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS total_tasks,
+                  COUNT(*) FILTER (WHERE task_status = 'Completed')::int AS completed_tasks
+             FROM tasks WHERE project_id = p.pro_id) tc ON true
+        WHERE ${where}
+        GROUP BY 1
+        ORDER BY total_projects DESC, group_name`,
+      params
+    );
+    rows.forEach((r) => { r.completion_percentage = pct(r.completed_tasks, r.total_tasks); });
+
+    const columns = [
+      { key: 'group_name', label: groupLabel }, { key: 'total_projects', label: 'Total Projects' },
+      { key: 'planning', label: 'Planning' }, { key: 'ongoing', label: 'Ongoing' },
+      { key: 'completed', label: 'Completed' }, { key: 'total_tasks', label: 'Total Tasks' },
+      { key: 'completed_tasks', label: 'Completed Tasks' }, { key: 'completion_percentage', label: 'Task Completion %' },
+    ];
+    const summary = { groups: rows.length, total_projects: rows.reduce((a, r) => a + r.total_projects, 0) };
+    reply(req, res, fileName, columns, rows, { summary });
+  } catch (e) { fail(res, e, errLabel); }
+};
+
+// GET /api/reports/by-domain?status=&from=&to=
+const projectsByDomain = (req, res) =>
+  groupedProjects(req, res, "COALESCE(NULLIF(btrim(p.pro_domain), ''), 'General')",
+                  'Domain', 'projects-by-domain', 'Domain Report Error:');
+
+// GET /api/reports/funders?status=&from=&to=
+const funderReport = (req, res) =>
+  groupedProjects(req, res, "COALESCE(NULLIF(btrim(p.pro_funder), ''), 'Not specified')",
+                  'Funder', 'funder-report', 'Funder Report Error:');
+
+// GET /api/reports/priority?priority=&status=&from=&to=
+// Default: open tasks only (Pending + In_Progress), High first. from / to filter on the task DEADLINE.
+const priorityReport = async (req, res) => {
+  try {
+    const f = readFilters(req, TASK_STATUSES);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+
+    const scope = projectScope(req.user, 1);
+    const params = [...scope.params];
+    let where = `p.pro_is_archived = false AND ${scope.sql}`;
+    if (f.status) { params.push(f.status); where += ` AND COALESCE(t.task_status, 'Pending') = $${params.length}`; }
+    else where += " AND COALESCE(t.task_status, 'Pending') <> 'Completed'";
+    if (f.priority) { params.push(f.priority); where += ` AND t.task_priority = $${params.length}`; }
+    if (f.from)     { params.push(f.from);     where += ` AND t.deadline >= $${params.length}`; }
+    if (f.to)       { params.push(f.to);       where += ` AND t.deadline <= $${params.length}`; }
+
+    const { rows } = await db.query(
+      `SELECT t.task_id, p.pro_title, t.task_title, u.user_name AS assigned_to_name,
+              t.task_priority, COALESCE(t.task_status, 'Pending') AS task_status,
+              t.deadline::text AS deadline,
+              CASE WHEN COALESCE(t.task_status, 'Pending') <> 'Completed' AND t.deadline < ${IST_TODAY}
+                   THEN ${IST_TODAY} - t.deadline END AS days_overdue
+         FROM tasks t
+         JOIN projects p ON p.pro_id = t.project_id
+         LEFT JOIN users u ON u.user_id = t.task_assigned_to
+        WHERE ${where}
+        ORDER BY CASE t.task_priority WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END,
+                 t.deadline ASC NULLS LAST, t.task_id
+        LIMIT 5000`,
+      params
+    );
+
+    const summary = { total: rows.length, High: 0, Medium: 0, Low: 0, overdue: 0 };
+    rows.forEach((r) => {
+      if (summary[r.task_priority] !== undefined) summary[r.task_priority] += 1;
+      if (r.days_overdue !== null) summary.overdue += 1;
+    });
+
+    const columns = [
+      { key: 'task_id', label: 'Task ID' }, { key: 'pro_title', label: 'Project' },
+      { key: 'task_title', label: 'Task' }, { key: 'assigned_to_name', label: 'Assigned To' },
+      { key: 'task_priority', label: 'Priority' }, { key: 'task_status', label: 'Status' },
+      { key: 'deadline', label: 'Deadline' }, { key: 'days_overdue', label: 'Days Overdue' },
+    ];
+    reply(req, res, 'priority-report', columns, rows, { summary });
+  } catch (e) { fail(res, e, 'Priority Report Error:'); }
+};
+
+// GET /api/reports/monthly-activity?from=&to=     (default: the last 12 months)
+// One row per month: projects started, tasks created, tasks completed.
+// "Completed" uses the task's last-updated month, because there is no completion-date column.
+const monthlyActivity = async (req, res) => {
+  try {
+    const f = readFilters(req, null);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+
+    const scope = projectScope(req.user, 1);
+    const k = scope.params.length;
+    const params = [...scope.params, f.from || null, f.to || null];
+    const FROM = `COALESCE($${k + 1}::date, (date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata') - interval '11 months')::date)`;
+    const TO = `COALESCE($${k + 2}::date, 'infinity'::date)`;
+    const taskMonth = (col, extra = '') => `
+      SELECT date_trunc('month', t.${col} AT TIME ZONE 'Asia/Kolkata')::date AS m, COUNT(*)::int AS n
+        FROM tasks t JOIN projects p ON p.pro_id = t.project_id
+       WHERE p.pro_is_archived = false AND ${scope.sql} ${extra}
+         AND (t.${col} AT TIME ZONE 'Asia/Kolkata')::date >= ${FROM}
+         AND (t.${col} AT TIME ZONE 'Asia/Kolkata')::date <= ${TO}
+       GROUP BY 1`;
+
+    const { rows } = await db.query(
+      `WITH created AS (${taskMonth('task_created_at')}),
+            done AS (${taskMonth('task_updated_at', "AND t.task_status = 'Completed'")}),
+            started AS (
+              SELECT date_trunc('month', p.start_date::timestamp)::date AS m, COUNT(*)::int AS n
+                FROM projects p
+               WHERE p.pro_is_archived = false AND ${scope.sql} AND p.start_date IS NOT NULL
+                 AND p.start_date >= ${FROM} AND p.start_date <= ${TO}
+               GROUP BY 1)
+       SELECT to_char(mm.m, 'YYYY-MM') AS month,
+              COALESCE(s.n, 0) AS projects_started,
+              COALESCE(c.n, 0) AS tasks_created,
+              COALESCE(d.n, 0) AS tasks_completed
+         FROM (SELECT m FROM created UNION SELECT m FROM done UNION SELECT m FROM started) mm
+         LEFT JOIN started s ON s.m = mm.m
+         LEFT JOIN created c ON c.m = mm.m
+         LEFT JOIN done d ON d.m = mm.m
+        ORDER BY mm.m`,
+      params
+    );
+
+    const columns = [
+      { key: 'month', label: 'Month' }, { key: 'projects_started', label: 'Projects Started' },
+      { key: 'tasks_created', label: 'Tasks Created' }, { key: 'tasks_completed', label: 'Tasks Completed' },
+    ];
+    const sum = (key) => rows.reduce((a, r) => a + r[key], 0);
+    reply(req, res, 'monthly-activity', columns, rows, {
+      summary: { projects_started: sum('projects_started'), tasks_created: sum('tasks_created'), tasks_completed: sum('tasks_completed') },
+    });
+  } catch (e) { fail(res, e, 'Monthly Activity Report Error:'); }
+};
+module.exports = {
+  projectSummary, completedProjects, taskStatus,
+  projectsByDomain, funderReport, priorityReport, monthlyActivity,
+};
