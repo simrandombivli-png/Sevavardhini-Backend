@@ -376,7 +376,7 @@ const listRemarks = async (req, res) => {
     if (!seen.rows[0]) return res.status(404).json({ success: false, message: 'Task not found' });
 
     const { rows } = await db.query(
-      `SELECT r.remark_id, r.remark_text, r.remark_created_at, r.remark_user_id, u.user_name AS remark_by
+      `SELECT r.remark_id, r.remark_text, r.remark_created_at, r.remark_user_id, u.user_name AS remark_by, r.remark_id AS id, r.remark_text AS remark, r.remark_created_at AS created_at, r.remark_user_id AS user_id, r.remark_task_id AS task_id
          FROM task_remarks r JOIN users u ON u.user_id = r.remark_user_id
         WHERE r.remark_task_id = $1
         ORDER BY r.remark_created_at DESC, r.remark_id DESC`, [id]);
@@ -391,7 +391,7 @@ const addRemark = async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) return res.status(400).json({ success: false, message: 'Invalid task id' });
-    const text = parseRemark(req.body?.remark_text);
+    const text = parseRemark(req.body?.remark_text ?? req.body?.remark);
     if (!text) return res.status(400).json({ success: false, message: 'remark_text must be 1 to 500 characters' });
 
     const out = await withTransaction(async (client) => {
@@ -399,7 +399,7 @@ const addRemark = async (req, res) => {
       const ins = await client.query(
         `INSERT INTO task_remarks (remark_task_id, remark_user_id, remark_text)
          VALUES ($1, $2, $3)
-         RETURNING remark_id, remark_text, remark_created_at, remark_user_id`,
+         RETURNING remark_id AS id, remark_text AS remark, remark_created_at AS created_at, remark_user_id AS user_id, remark_task_id AS task_id`,
         [id, req.user.user_id, text]);
       await audit(client, req.user.user_id, 'REMARK', id, { remark_id: ins.rows[0].remark_id });
       return { remark: ins.rows[0], task: await fetchOne(client, id) };

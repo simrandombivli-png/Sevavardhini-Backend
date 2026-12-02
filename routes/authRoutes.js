@@ -10,4 +10,5 @@ const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000,
 router.post('/login', loginLimiter, login);   
 router.get('/me', authenticateToken, getMe);
 router.patch('/change-password', authenticateToken, changePassword);
+router.put('/change-password', authenticateToken, changePassword);
 module.exports = router;

@@ -14,6 +14,7 @@ router.get('/', c.listProjects);                       // each role sees only it
 router.get('/:id', c.getProject);
 router.post('/', authorizeRoles('Admin'), c.createProject);
 router.patch('/:id', authorizeRoles('Admin', 'Project_Manager'), c.updateProject);
+router.put('/:id', authorizeRoles('Admin', 'Project_Manager'), c.updateProject);
 router.delete('/:id', authorizeRoles('Admin'), c.archiveProject);   // archives, never really deletes
 router.post('/:id/restore', authorizeRoles('Admin'), c.restoreProject);
 

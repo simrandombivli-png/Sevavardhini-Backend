@@ -28,6 +28,7 @@ CREATE TABLE public.projects (
   pro_is_archived boolean NOT NULL DEFAULT false,
   pro_archived_at timestamp with time zone,
   pro_archived_by integer,
+  pro_funder character varying NOT NULL DEFAULT 'Not specified'::character varying,
   CONSTRAINT projects_pkey PRIMARY KEY (pro_id),
   CONSTRAINT projects_pro_managed_by_fkey FOREIGN KEY (pro_managed_by) REFERENCES public.users(user_id),
   CONSTRAINT projects_pro_archived_by_fkey FOREIGN KEY (pro_archived_by) REFERENCES public.users(user_id)
@@ -75,4 +76,14 @@ CREATE TABLE public.audit_logs (
   log_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT audit_logs_pkey PRIMARY KEY (log_id),
   CONSTRAINT audit_logs_log_user_id_fkey FOREIGN KEY (log_user_id) REFERENCES public.users(user_id)
+);
+CREATE TABLE public.task_remarks (
+  remark_id integer NOT NULL DEFAULT nextval('task_remarks_remark_id_seq'::regclass),
+  remark_task_id integer NOT NULL,
+  remark_user_id integer NOT NULL,
+  remark_text text NOT NULL CHECK (char_length(remark_text) >= 1 AND char_length(remark_text) <= 500),
+  remark_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT task_remarks_pkey PRIMARY KEY (remark_id),
+  CONSTRAINT task_remarks_remark_task_id_fkey FOREIGN KEY (remark_task_id) REFERENCES public.tasks(task_id),
+  CONSTRAINT task_remarks_remark_user_id_fkey FOREIGN KEY (remark_user_id) REFERENCES public.users(user_id)
 );

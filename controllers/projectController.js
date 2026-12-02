@@ -25,11 +25,11 @@ const parseProject = (b = {}, partial) => {
     if (!v || v.length > 150) errors.push('pro_title is required (max 150 characters)');
     data.pro_title = v;
   }
-  // CSR / funding company: required when creating a project
-  if (!partial || has('pro_funder')) {
+  // CSR / funding company: optional
+  if (has('pro_funder')) {
     const v = typeof b.pro_funder === 'string' ? b.pro_funder.trim() : '';
-    if (!v || v.length > 150) errors.push('pro_funder (CSR / funding company) is required (max 150 characters)');
-    data.pro_funder = v;
+    if (v.length > 150) errors.push('pro_funder must be at most 150 characters');
+    data.pro_funder = v || null;
   }
   if (has('pro_description')) {
     if (b.pro_description !== null && typeof b.pro_description !== 'string') {
@@ -258,7 +258,7 @@ const createProject = async (req, res) => {
        VALUES ($1, $2, COALESCE($3, 'General'), COALESCE($4, 'Planning'), $5, $6, $7, $8)
        RETURNING pro_id`,
       [data.pro_title, data.pro_description ?? null, data.pro_domain ?? null, data.pro_status ?? null,
-       data.start_date ?? null, data.end_date ?? null, data.pro_managed_by, data.pro_funder]
+       data.start_date ?? null, data.end_date ?? null, data.pro_managed_by, data.pro_funder ?? null]
     );
     const id = ins.rows[0].pro_id;
     await setCoordinators(client, id, coordinatorIds);
