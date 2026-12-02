@@ -84,6 +84,6 @@ CREATE TABLE public.task_remarks (
   remark_text text NOT NULL CHECK (char_length(remark_text) >= 1 AND char_length(remark_text) <= 500),
   remark_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT task_remarks_pkey PRIMARY KEY (remark_id),
-  CONSTRAINT task_remarks_remark_task_id_fkey FOREIGN KEY (remark_task_id) REFERENCES public.tasks(task_id),
-  CONSTRAINT task_remarks_remark_user_id_fkey FOREIGN KEY (remark_user_id) REFERENCES public.users(user_id)
+  CONSTRAINT task_remarks_remark_user_id_fkey FOREIGN KEY (remark_user_id) REFERENCES public.users(user_id),
+  CONSTRAINT task_remarks_remark_task_id_fkey FOREIGN KEY (remark_task_id) REFERENCES public.tasks(task_id)
 );
