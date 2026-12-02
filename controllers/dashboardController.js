@@ -1,4 +1,46 @@
 const db = require('../config/db');
+const { projectScope } = require('../utils/scope');
+const buildSummary = async (user) => {
+const ps = projectScope(user, 1);
+const ts = user.role === 'Coordinator'
+? { sql: 't.task_assigned_to = $1', params: [user.user_id] } // a coordinator counts only their own tasks
+: ps;
+const proj = await db.query(
+`SELECT COUNT(*)::int AS total,
+COUNT(*) FILTER (WHERE p.pro_status = 'Planning')::int AS planning,
+COUNT(*) FILTER (WHERE p.pro_status = 'Ongoing')::int AS ongoing,
+COUNT(*) FILTER (WHERE p.pro_status = 'Completed')::int AS completed
+FROM projects p
+WHERE p.pro_is_archived = false AND ${ps.sql}`, ps.params);
+const tasks = await db.query(
+`SELECT COUNT(*)::int AS total,
+COUNT(*) FILTER (WHERE COALESCE(t.task_status,'Pending') = 'Pending')::int AS pending,
+COUNT(*) FILTER (WHERE t.task_status = 'In_Progress')::int AS in_progress,
+COUNT(*) FILTER (WHERE t.task_status = 'Completed')::int AS completed,
+COUNT(*) FILTER (WHERE COALESCE(t.task_status,'Pending') <> 'Completed' AND t.deadline < (NOW() AT TIME ZONE 'Asia/Kolkata')::date)::int AS delayed
+FROM tasks t JOIN projects p ON p.pro_id = t.project_id
+WHERE p.pro_is_archived = false AND ${ts.sql}`, ts.params);
+const recent = await db.query(
+`SELECT p.pro_id, p.pro_title, p.pro_status, p.pro_updated_at
+FROM projects p
+WHERE p.pro_is_archived = false AND ${ps.sql}
+ORDER BY p.pro_updated_at DESC LIMIT 5`, ps.params);
+const pr = proj.rows[0], tk = tasks.rows[0];
+return {
+projects: { total: pr.total, active: pr.ongoing, planning: pr.planning, completed: pr.completed },
+tasks: tk,
+recentUpdates: recent.rows,
+charts: {
+projectsByStatus: [
+{ label: 'Planning', count: pr.planning }, { label: 'Ongoing', count: pr.ongoing }, { label: 'Completed', count: pr.completed },
+],
+tasksByStatus: [
+{ label: 'Pending', count: tk.pending }, { label: 'In_Progress', count: tk.in_progress }, { label: 'Completed', count: tk.completed },
+],
+},
+};
+};
+
 
 const getDashboardData = async (req, res) => {
   const { user_id, role } = req.user;
@@ -72,6 +114,7 @@ const getDashboardData = async (req, res) => {
       };
     }
 
+    dashboardData.summary = await buildSummary(req.user);
     res.status(200).json({
       success: true,
       data: dashboardData
