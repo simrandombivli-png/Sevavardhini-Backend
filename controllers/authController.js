@@ -75,8 +75,8 @@ const changePassword = async (req, res) => {
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ success: false, message: 'Please provide current_password and new_password' });
     }
-    if (newPassword.length < 8 || Buffer.byteLength(newPassword, 'utf8') > 72) {
-      return res.status(400).json({ success: false, message: 'New password must be 8 to 72 characters long' });
+    if (newPassword.length < 8 || newPassword.length > 16) {
+      return res.status(400).json({ success: false, message: 'New password must be 8 to 16 characters long' });
     }
     if (newPassword === currentPassword) {
       return res.status(400).json({ success: false, message: 'New password must be different from the current password' });

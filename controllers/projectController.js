@@ -2,8 +2,8 @@ const db = require('../config/db');
 
 // Keep this list in sync with the CHECK constraint on projects.pro_status in the database.
 const STATUSES = ['Planning', 'Ongoing', 'Completed'];
-// Fields an Admin or the owning Project Manager may change.
-const FIELDS = ['pro_title', 'pro_description', 'pro_domain', 'pro_status', 'start_date', 'end_date'];
+// Fields an Admin may change. A Project Manager may only change pro_status (see updateProject).
+const FIELDS = ['pro_title', 'pro_description', 'pro_domain', 'pro_status', 'start_date', 'end_date', 'pro_funder'];
 
 // ---------- validation ----------
 const parseId = (v) => {
@@ -24,6 +24,12 @@ const parseProject = (b = {}, partial) => {
     const v = typeof b.pro_title === 'string' ? b.pro_title.trim() : '';
     if (!v || v.length > 150) errors.push('pro_title is required (max 150 characters)');
     data.pro_title = v;
+  }
+  // CSR / funding company: required when creating a project
+  if (!partial || has('pro_funder')) {
+    const v = typeof b.pro_funder === 'string' ? b.pro_funder.trim() : '';
+    if (!v || v.length > 150) errors.push('pro_funder (CSR / funding company) is required (max 150 characters)');
+    data.pro_funder = v;
   }
   if (has('pro_description')) {
     if (b.pro_description !== null && typeof b.pro_description !== 'string') {
@@ -69,8 +75,10 @@ const parseProject = (b = {}, partial) => {
 
 // ---------- helpers ----------
 const PROJECT_SELECT = `
-  SELECT p.pro_id, p.pro_title, p.pro_description, p.pro_domain, p.pro_status,
+  SELECT p.pro_id, p.pro_title, p.pro_description, p.pro_domain, p.pro_status, p.pro_funder,
          p.start_date::text AS start_date, p.end_date::text AS end_date,
+         CASE WHEN p.start_date IS NOT NULL AND p.end_date IS NOT NULL
+              THEN (p.end_date - p.start_date + 1) END AS duration_days,
          p.pro_managed_by, m.user_name AS manager_name,
          p.pro_created_at, p.pro_updated_at, p.pro_archived_at,
          COALESCE(json_agg(json_build_object('user_id', c.user_id, 'user_name', c.user_name))
@@ -79,7 +87,9 @@ const PROJECT_SELECT = `
     LEFT JOIN users m ON m.user_id = p.pro_managed_by
     LEFT JOIN project_coordinators pc ON pc.coord_project_id = p.pro_id
     LEFT JOIN users c ON c.user_id = pc.coord_user_id`;
-const PROJECT_GROUP = ' GROUP BY p.pro_id, m.user_id ORDER BY p.pro_created_at DESC';
+// Ongoing first, then Planning, Completed last; newest first inside each group
+const PROJECT_GROUP = ` GROUP BY p.pro_id, m.user_id
+  ORDER BY CASE p.pro_status WHEN 'Ongoing' THEN 0 WHEN 'Planning' THEN 1 ELSE 2 END, p.pro_created_at DESC`;
 const ARCHIVED_GROUP = ' GROUP BY p.pro_id, m.user_id ORDER BY p.pro_archived_at DESC';
 
 // Which (non-archived) projects the logged-in role may see. Pushes its parameter onto `params`.
@@ -244,11 +254,11 @@ const createProject = async (req, res) => {
 
     const ins = await client.query(
       `INSERT INTO projects (pro_title, pro_description, pro_domain, pro_status,
-                             start_date, end_date, pro_managed_by)
-       VALUES ($1, $2, COALESCE($3, 'General'), COALESCE($4, 'Planning'), $5, $6, $7)
+                             start_date, end_date, pro_managed_by, pro_funder)
+       VALUES ($1, $2, COALESCE($3, 'General'), COALESCE($4, 'Planning'), $5, $6, $7, $8)
        RETURNING pro_id`,
       [data.pro_title, data.pro_description ?? null, data.pro_domain ?? null, data.pro_status ?? null,
-       data.start_date ?? null, data.end_date ?? null, data.pro_managed_by]
+       data.start_date ?? null, data.end_date ?? null, data.pro_managed_by, data.pro_funder]
     );
     const id = ins.rows[0].pro_id;
     await setCoordinators(client, id, coordinatorIds);
@@ -264,16 +274,22 @@ const createProject = async (req, res) => {
   }
 };
 
-// Admin: any project, and may change the manager and coordinators.
-// Project Manager: only their own project, and only the basic fields.
+// Admin: any project, all details, and may change the manager and coordinators.
+// Project Manager: only their own project, and ONLY the status.
 const updateProject = async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ success: false, message: 'Invalid project id' });
 
   const isAdmin = req.user.role === 'Admin';
   const body = req.body || {};
-  if (!isAdmin && (body.pro_managed_by !== undefined || body.coordinator_ids !== undefined)) {
-    return res.status(403).json({ success: false, message: 'Only an Admin can change the project manager or coordinators' });
+  if (!isAdmin) {
+    const others = Object.keys(body).filter((k) => k !== 'pro_status');
+    if (others.length) {
+      return res.status(403).json({
+        success: false,
+        message: 'Project Managers can only change the project status. Only an Admin can edit project details',
+      });
+    }
   }
 
   const { errors, data } = parseProject(body, true);
@@ -281,7 +297,7 @@ const updateProject = async (req, res) => {
 
   const sets = [];
   const params = [];
-  const allowed = isAdmin ? [...FIELDS, 'pro_managed_by'] : FIELDS; // fixed whitelist, so column names are safe
+  const allowed = isAdmin ? [...FIELDS, 'pro_managed_by'] : ['pro_status']; // fixed whitelist, so column names are safe
   for (const f of allowed) {
     if (f in data) { params.push(data[f]); sets.push(`${f} = $${params.length}`); }
   }
