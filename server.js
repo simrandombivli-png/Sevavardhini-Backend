@@ -11,6 +11,9 @@ const authRoutes = require('./routes/authRoutes');
 const dashboardRoutes = require('./routes/dashboardRoutes');   
 const projectRoutes = require('./routes/projectRoutes');
 const taskRoutes = require('./routes/taskRoutes');
+const progressRoutes = require('./routes/progressRoutes');
+const reportRoutes = require('./routes/reportRoutes');
+
 const app = express();
 const allowedOrigins = process.env.FRONTEND_URL.split(',').map((s) => s.trim());
 
@@ -29,6 +32,9 @@ app.get('/health', async (req, res) => {
   catch { res.status(503).json({ status: 'unavailable' }); }
 });
 app.use('/api/tasks', taskRoutes);
+app.use('/api/progress', progressRoutes);
+app.use('/api/reports', reportRoutes);
+
 
 // Start Server
 const PORT = process.env.PORT || 5000;
