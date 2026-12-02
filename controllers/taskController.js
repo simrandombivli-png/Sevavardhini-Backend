@@ -58,11 +58,24 @@ const parseTask = (b = {}, partial) => {
 };
 
 // ---------- helpers ----------
+// "Today" in Indian time, so a task is overdue only after its deadline day has fully passed
+const TODAY = `(NOW() AT TIME ZONE 'Asia/Kolkata')::date`;
+const OVERDUE = `(t.deadline IS NOT NULL AND t.deadline < ${TODAY} AND COALESCE(t.task_status, 'Pending') <> 'Completed')`;
+// A remark written on or after the deadline day counts as the explanation for the delay
+const HAS_LATE_REMARK = `EXISTS (SELECT 1 FROM task_remarks r0
+                                  WHERE r0.remark_task_id = t.task_id
+                                    AND r0.remark_created_at >= (t.deadline::timestamp AT TIME ZONE 'Asia/Kolkata'))`;
+
 const TASK_SELECT = `
   SELECT t.task_id, t.project_id, p.pro_title, t.task_title, t.task_description,
          t.task_assigned_to, u.user_name AS assigned_to_name,
          t.task_status, t.task_priority, t.deadline::text AS deadline,
-         t.task_created_at, t.task_updated_at
+         t.task_created_at, t.task_updated_at,
+         ${OVERDUE} AS is_overdue,
+         (${OVERDUE} AND NOT ${HAS_LATE_REMARK}) AS remark_required,
+         (SELECT COUNT(*)::int FROM task_remarks r1 WHERE r1.remark_task_id = t.task_id) AS remark_count,
+         (SELECT r2.remark_text FROM task_remarks r2 WHERE r2.remark_task_id = t.task_id
+           ORDER BY r2.remark_created_at DESC, r2.remark_id DESC LIMIT 1) AS latest_remark
     FROM tasks t
     JOIN projects p ON p.pro_id = t.project_id
     LEFT JOIN users u ON u.user_id = t.task_assigned_to`;
@@ -138,7 +151,9 @@ const checkAssignee = async (client, projectId, userId) => {
 const loadForChange = async (client, taskId, user) => {
   const { rows } = await client.query(
     `SELECT t.task_id, t.project_id, t.task_assigned_to, t.task_status,
-            p.pro_managed_by, p.pro_is_archived
+            p.pro_managed_by, p.pro_is_archived,
+            (t.deadline IS NOT NULL AND t.deadline < ${TODAY}) AS deadline_passed,
+            ${HAS_LATE_REMARK} AS has_late_remark
        FROM tasks t JOIN projects p ON p.pro_id = t.project_id
       WHERE t.task_id = $1
         FOR UPDATE OF t`,
@@ -306,10 +321,32 @@ const updateStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: `task_status must be one of: ${STATUSES.join(', ')}` });
     }
 
+    // Optional remark sent together with the status change
+    let remarkText = null;
+    if (req.body?.remark !== undefined && req.body.remark !== null) {
+      remarkText = parseRemark(req.body.remark);
+      if (!remarkText) {
+        return res.status(400).json({ success: false, message: 'remark must be 1 to 500 characters' });
+      }
+    }
+
     const task = await withTransaction(async (client) => {
       const current = await loadForChange(client, id, req.user);
+
+      // NGO rule: a coordinator must explain why an overdue task is not completed
+      if (req.user.role === 'Coordinator' && current.deadline_passed && status !== 'Completed'
+          && !current.has_late_remark && !remarkText) {
+        throw new HttpError(400, 'This task is past its deadline. Add a remark explaining why it is not completed');
+      }
+
       await client.query(
         'UPDATE tasks SET task_status = $1, task_updated_at = NOW() WHERE task_id = $2', [status, id]);
+      if (remarkText) {
+        const r = await client.query(
+          `INSERT INTO task_remarks (remark_task_id, remark_user_id, remark_text)
+           VALUES ($1, $2, $3) RETURNING remark_id`, [id, req.user.user_id, remarkText]);
+        await audit(client, req.user.user_id, 'REMARK', id, { remark_id: r.rows[0].remark_id });
+      }
       await audit(client, req.user.user_id, 'STATUS', id, { from: current.task_status, to: status });
       return fetchOne(client, id);
     });
@@ -317,6 +354,60 @@ const updateStatus = async (req, res) => {
     res.status(200).json({ success: true, message: 'Status updated', task });
   } catch (error) {
     handleError(res, error, 'Update Status Error:');
+  }
+};
+
+// ---------- remarks ----------
+const parseRemark = (v) => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t.length >= 1 && t.length <= 500 ? t : null;
+};
+
+// GET /api/tasks/:id/remarks   (anyone who can see the task)
+const listRemarks = async (req, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ success: false, message: 'Invalid task id' });
+    const vis = visibility(req.user, 2);
+    const seen = await db.query(
+      `SELECT 1 FROM tasks t JOIN projects p ON p.pro_id = t.project_id WHERE t.task_id = $1 AND ${vis.sql}`,
+      [id, ...vis.params]);
+    if (!seen.rows[0]) return res.status(404).json({ success: false, message: 'Task not found' });
+
+    const { rows } = await db.query(
+      `SELECT r.remark_id, r.remark_text, r.remark_created_at, r.remark_user_id, u.user_name AS remark_by
+         FROM task_remarks r JOIN users u ON u.user_id = r.remark_user_id
+        WHERE r.remark_task_id = $1
+        ORDER BY r.remark_created_at DESC, r.remark_id DESC`, [id]);
+    res.status(200).json({ success: true, count: rows.length, remarks: rows });
+  } catch (error) {
+    handleError(res, error, 'List Remarks Error:');
+  }
+};
+
+// POST /api/tasks/:id/remarks   (the Coordinator the task is assigned to)
+const addRemark = async (req, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ success: false, message: 'Invalid task id' });
+    const text = parseRemark(req.body?.remark_text);
+    if (!text) return res.status(400).json({ success: false, message: 'remark_text must be 1 to 500 characters' });
+
+    const out = await withTransaction(async (client) => {
+      await loadForChange(client, id, req.user);   // 404 unless the task is theirs; 409 if project archived
+      const ins = await client.query(
+        `INSERT INTO task_remarks (remark_task_id, remark_user_id, remark_text)
+         VALUES ($1, $2, $3)
+         RETURNING remark_id, remark_text, remark_created_at, remark_user_id`,
+        [id, req.user.user_id, text]);
+      await audit(client, req.user.user_id, 'REMARK', id, { remark_id: ins.rows[0].remark_id });
+      return { remark: ins.rows[0], task: await fetchOne(client, id) };
+    });
+
+    res.status(201).json({ success: true, message: 'Remark added', remark: out.remark, task: out.task });
+  } catch (error) {
+    handleError(res, error, 'Add Remark Error:');
   }
 };
 
@@ -363,4 +454,4 @@ const listAssignees = async (req, res) => {
   }
 };
 
-module.exports = { listTasks, getTask, createTask, updateTask, updateStatus, deleteTask, listAssignees };
+module.exports = { listTasks, getTask, createTask, updateTask, updateStatus, deleteTask, listAssignees, listRemarks, addRemark };
