@@ -25,11 +25,11 @@ const parseProject = (b = {}, partial) => {
     if (!v || v.length > 150) errors.push('pro_title is required (max 150 characters)');
     data.pro_title = v;
   }
-  // CSR / funding company: optional
-  if (has('pro_funder')) {
+  // CSR / funding company: required when creating; if sent on update it cannot be empty
+  if (!partial || has('pro_funder')) {
     const v = typeof b.pro_funder === 'string' ? b.pro_funder.trim() : '';
-    if (v.length > 150) errors.push('pro_funder must be at most 150 characters');
-    data.pro_funder = v || null;
+    if (!v || v.length > 150) errors.push('pro_funder (CSR / funding company) is required (max 150 characters)');
+    data.pro_funder = v;
   }
   if (has('pro_description')) {
     if (b.pro_description !== null && typeof b.pro_description !== 'string') {
