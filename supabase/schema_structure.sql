@@ -18,7 +18,7 @@ CREATE TABLE public.projects (
   pro_id integer NOT NULL DEFAULT nextval('projects_pro_id_seq'::regclass),
   pro_title character varying NOT NULL,
   pro_description text,
-  pro_domain character varying DEFAULT 'General'::character varying,
+  pro_domain character varying NOT NULL DEFAULT 'General'::character varying,
   pro_status character varying DEFAULT 'Planning'::character varying CHECK (pro_status::text = ANY (ARRAY['Planning'::character varying, 'Ongoing'::character varying, 'Completed'::character varying]::text[])),
   start_date date,
   end_date date,
@@ -28,10 +28,14 @@ CREATE TABLE public.projects (
   pro_is_archived boolean NOT NULL DEFAULT false,
   pro_archived_at timestamp with time zone,
   pro_archived_by integer,
-  pro_funder character varying NOT NULL DEFAULT 'Not specified'::character varying,
+  pro_funder character varying NOT NULL DEFAULT 'NA'::character varying,
+  pro_location character varying NOT NULL CHECK (char_length(btrim(pro_location::text)) >= 1),
+  pro_details text CHECK (pro_details IS NULL OR char_length(pro_details) <= 2000),
   CONSTRAINT projects_pkey PRIMARY KEY (pro_id),
+  CONSTRAINT projects_pro_domain_fkey FOREIGN KEY (pro_domain) REFERENCES public.domains(domain_name),
   CONSTRAINT projects_pro_managed_by_fkey FOREIGN KEY (pro_managed_by) REFERENCES public.users(user_id),
-  CONSTRAINT projects_pro_archived_by_fkey FOREIGN KEY (pro_archived_by) REFERENCES public.users(user_id)
+  CONSTRAINT projects_pro_archived_by_fkey FOREIGN KEY (pro_archived_by) REFERENCES public.users(user_id),
+  CONSTRAINT projects_pro_funder_fkey FOREIGN KEY (pro_funder) REFERENCES public.funders(funder_name)
 );
 CREATE TABLE public.tasks (
   task_id integer NOT NULL DEFAULT nextval('tasks_task_id_seq'::regclass),
@@ -83,7 +87,48 @@ CREATE TABLE public.task_remarks (
   remark_user_id integer NOT NULL,
   remark_text text NOT NULL CHECK (char_length(remark_text) >= 1 AND char_length(remark_text) <= 500),
   remark_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  remark_reason character varying,
   CONSTRAINT task_remarks_pkey PRIMARY KEY (remark_id),
   CONSTRAINT task_remarks_remark_user_id_fkey FOREIGN KEY (remark_user_id) REFERENCES public.users(user_id),
+  CONSTRAINT task_remarks_remark_reason_fkey FOREIGN KEY (remark_reason) REFERENCES public.delay_reasons(reason_name),
   CONSTRAINT task_remarks_remark_task_id_fkey FOREIGN KEY (remark_task_id) REFERENCES public.tasks(task_id)
+);
+CREATE TABLE public.domains (
+  domain_id integer GENERATED ALWAYS AS IDENTITY NOT NULL,
+  domain_name character varying NOT NULL UNIQUE,
+  domain_is_active boolean NOT NULL DEFAULT true,
+  domain_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT domains_pkey PRIMARY KEY (domain_id)
+);
+CREATE TABLE public.funders (
+  funder_id integer GENERATED ALWAYS AS IDENTITY NOT NULL,
+  funder_name character varying NOT NULL UNIQUE CHECK (char_length(btrim(funder_name::text)) >= 1 AND char_length(btrim(funder_name::text)) <= 150),
+  funder_is_active boolean NOT NULL DEFAULT true,
+  funder_created_by integer,
+  funder_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT funders_pkey PRIMARY KEY (funder_id),
+  CONSTRAINT funders_funder_created_by_fkey FOREIGN KEY (funder_created_by) REFERENCES public.users(user_id)
+);
+CREATE TABLE public.partner_organizations (
+  partner_id integer GENERATED ALWAYS AS IDENTITY NOT NULL,
+  partner_name character varying NOT NULL CHECK (char_length(btrim(partner_name::text)) >= 1 AND char_length(btrim(partner_name::text)) <= 150),
+  partner_created_by integer,
+  partner_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT partner_organizations_pkey PRIMARY KEY (partner_id),
+  CONSTRAINT partner_organizations_partner_created_by_fkey FOREIGN KEY (partner_created_by) REFERENCES public.users(user_id)
+);
+CREATE TABLE public.project_partners (
+  pp_project_id integer NOT NULL,
+  pp_partner_id integer NOT NULL,
+  pp_assigned_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT project_partners_pkey PRIMARY KEY (pp_project_id, pp_partner_id),
+  CONSTRAINT project_partners_pp_project_id_fkey FOREIGN KEY (pp_project_id) REFERENCES public.projects(pro_id),
+  CONSTRAINT project_partners_pp_partner_id_fkey FOREIGN KEY (pp_partner_id) REFERENCES public.partner_organizations(partner_id)
+);
+CREATE TABLE public.delay_reasons (
+  reason_id integer GENERATED ALWAYS AS IDENTITY NOT NULL,
+  reason_name character varying NOT NULL UNIQUE,
+  reason_is_active boolean NOT NULL DEFAULT true,
+  reason_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT delay_reasons_pkey PRIMARY KEY (reason_id)
 );
