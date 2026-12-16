@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { projectScope } = require('../utils/scope');
+const { loadDelayedTasks, reasonCounts, NO_REASON } = require('../utils/delayed');
 const parseId = (v) => {
 const n = Number(v);
 return Number.isInteger(n) && n > 0 && n <= 2147483647 ? n : null;
@@ -37,6 +38,32 @@ console.error('List Progress Error:', error);
 res.status(500).json({ success: false, message: 'Internal server error' });
 }
 };
+// GET /api/progress/delayed?project_id=&reason=
+// Overview of all delayed tasks with the reason and remark behind each, plus how many tasks
+// each reason accounts for (the "common issues"). reason=<name> narrows the list; reason=NONE shows
+// tasks with no reason given. The counts always cover every delayed task.
+const getDelayed = async (req, res) => {
+  try {
+    let projectId = null;
+    if (req.query.project_id !== undefined) {
+      projectId = parseId(req.query.project_id);
+      if (!projectId) return res.status(400).json({ success: false, message: 'project_id must be a number' });
+    }
+    const all = await loadDelayedTasks(req.user, projectId);
+    const reasons = reasonCounts(all);
+    let tasks = all;
+    const want = typeof req.query.reason === 'string' ? req.query.reason.trim() : '';
+    if (want) {
+      const w = want.toUpperCase() === 'NONE' ? NO_REASON.toLowerCase() : want.toLowerCase();
+      tasks = all.filter((t) => (t.latest_reason || NO_REASON).toLowerCase() === w);
+    }
+    res.json({ success: true, total_delayed: all.length, count: tasks.length, reasons, tasks });
+  } catch (error) {
+    console.error('Delayed Overview Error:', error);
+    res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+};
+
 // GET /api/progress/:id -> one project: % complete + completed / pending / delayed task lists
 const getProgress = async (req, res) => {
 try {
@@ -59,6 +86,11 @@ if (req.user.role === 'Coordinator') { params.push(req.user.user_id); taskFilter
 const tasks = await db.query(
 `SELECT t.task_id, t.task_title, t.task_status, t.task_priority,
 t.deadline::text AS deadline, u.user_name AS assigned_to_name,
+(SELECT r.remark_reason FROM task_remarks r WHERE r.remark_task_id = t.task_id AND r.remark_reason IS NOT NULL
+ORDER BY r.remark_created_at DESC, r.remark_id DESC LIMIT 1) AS latest_reason,
+(SELECT r.remark_text FROM task_remarks r WHERE r.remark_task_id = t.task_id
+ORDER BY r.remark_created_at DESC, r.remark_id DESC LIMIT 1) AS latest_remark,
+(SELECT COUNT(*)::int FROM task_remarks r WHERE r.remark_task_id = t.task_id) AS remark_count,
 CASE WHEN COALESCE(t.task_status,'Pending') <> 'Completed' AND t.deadline < (NOW() AT TIME ZONE 'Asia/Kolkata')::date
 THEN (NOW() AT TIME ZONE 'Asia/Kolkata')::date - t.deadline END AS days_overdue
 FROM tasks t LEFT JOIN users u ON u.user_id = t.task_assigned_to
@@ -78,4 +110,4 @@ console.error('Get Progress Error:', error);
 res.status(500).json({ success: false, message: 'Internal server error' });
 }
 };
-module.exports = { listProgress, getProgress };
+module.exports = { listProgress, getProgress, getDelayed };

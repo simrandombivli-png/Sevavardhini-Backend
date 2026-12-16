@@ -75,7 +75,9 @@ const TASK_SELECT = `
          (${OVERDUE} AND NOT ${HAS_LATE_REMARK}) AS remark_required,
          (SELECT COUNT(*)::int FROM task_remarks r1 WHERE r1.remark_task_id = t.task_id) AS remark_count,
          (SELECT r2.remark_text FROM task_remarks r2 WHERE r2.remark_task_id = t.task_id
-           ORDER BY r2.remark_created_at DESC, r2.remark_id DESC LIMIT 1) AS latest_remark
+           ORDER BY r2.remark_created_at DESC, r2.remark_id DESC LIMIT 1) AS latest_remark,
+         (SELECT r3.remark_reason FROM task_remarks r3 WHERE r3.remark_task_id = t.task_id AND r3.remark_reason IS NOT NULL
+           ORDER BY r3.remark_created_at DESC, r3.remark_id DESC LIMIT 1) AS latest_reason
     FROM tasks t
     JOIN projects p ON p.pro_id = t.project_id
     LEFT JOIN users u ON u.user_id = t.task_assigned_to`;
@@ -311,6 +313,40 @@ const updateTask = async (req, res) => {
   }
 };
 
+// Reads { remark_reason, remark | remark_text } from a request body.
+//  - remark_reason: one of the delay reasons (dropdown), optional unless the task is overdue
+//  - remark text: optional (max 500). "Other" needs text. With a reason and no text, the reason is the text.
+const readRemarkInput = (body = {}) => {
+  const rawText = body.remark_text ?? body.remark;
+  let text = null;
+  if (rawText !== undefined && rawText !== null && !(typeof rawText === 'string' && rawText.trim() === '')) {
+    text = parseRemark(rawText);
+    if (!text) return { error: 'remark must be 1 to 500 characters' };
+  }
+  let reason = null;
+  if (body.remark_reason !== undefined && body.remark_reason !== null && body.remark_reason !== '') {
+    if (typeof body.remark_reason !== 'string') return { error: 'remark_reason must be one of the delay reasons' };
+    reason = body.remark_reason.replace(/\s+/g, ' ').trim();
+  }
+  return { text, reason };
+};
+
+// Matches the chosen reason to the delay_reasons list (ignoring capitals). 400 if it is not on the list.
+const matchReason = async (client, name) => {
+  const { rows } = await client.query(
+    `SELECT reason_name FROM delay_reasons WHERE lower(reason_name) = lower($1) AND reason_is_active = true`, [name]);
+  if (!rows[0]) throw new HttpError(400, 'remark_reason must be one of the delay reasons (see GET /api/lookups)');
+  return rows[0].reason_name;
+};
+
+// Saves a remark. Returns its id.
+const saveRemark = async (client, taskId, userId, text, reason) => {
+  const r = await client.query(
+    `INSERT INTO task_remarks (remark_task_id, remark_user_id, remark_text, remark_reason)
+     VALUES ($1, $2, $3, $4) RETURNING remark_id`, [taskId, userId, text || reason, reason]);
+  return r.rows[0].remark_id;
+};
+
 // PATCH /api/tasks/:id/status   (Admin, Project_Manager of that project, Coordinator it is assigned to)
 const updateStatus = async (req, res) => {
   try {
@@ -321,31 +357,26 @@ const updateStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: `task_status must be one of: ${STATUSES.join(', ')}` });
     }
 
-    // Optional remark sent together with the status change
-    let remarkText = null;
-    if (req.body?.remark !== undefined && req.body.remark !== null) {
-      remarkText = parseRemark(req.body.remark);
-      if (!remarkText) {
-        return res.status(400).json({ success: false, message: 'remark must be 1 to 500 characters' });
-      }
-    }
+    // Optional remark (reason + text) sent together with the status change
+    const input = readRemarkInput(req.body);
+    if (input.error) return res.status(400).json({ success: false, message: input.error });
 
     const task = await withTransaction(async (client) => {
       const current = await loadForChange(client, id, req.user);
 
-      // NGO rule: a coordinator must explain why an overdue task is not completed
+      // NGO rule: a coordinator must give a reason (dropdown) for an overdue task that is not completed
       if (req.user.role === 'Coordinator' && current.deadline_passed && status !== 'Completed'
-          && !current.has_late_remark && !remarkText) {
-        throw new HttpError(400, 'This task is past its deadline. Add a remark explaining why it is not completed');
+          && !current.has_late_remark && !input.reason) {
+        throw new HttpError(400, 'This task is past its deadline. Select a reason (remark_reason) for the delay');
       }
+      const reason = input.reason ? await matchReason(client, input.reason) : null;
+      if (reason === 'Other' && !input.text) throw new HttpError(400, 'Please describe the reason in the remark when you choose "Other"');
 
       await client.query(
         'UPDATE tasks SET task_status = $1, task_updated_at = NOW() WHERE task_id = $2', [status, id]);
-      if (remarkText) {
-        const r = await client.query(
-          `INSERT INTO task_remarks (remark_task_id, remark_user_id, remark_text)
-           VALUES ($1, $2, $3) RETURNING remark_id`, [id, req.user.user_id, remarkText]);
-        await audit(client, req.user.user_id, 'REMARK', id, { remark_id: r.rows[0].remark_id });
+      if (input.text || reason) {
+        const remarkId = await saveRemark(client, id, req.user.user_id, input.text, reason);
+        await audit(client, req.user.user_id, 'REMARK', id, { remark_id: remarkId, reason });
       }
       await audit(client, req.user.user_id, 'STATUS', id, { from: current.task_status, to: status });
       return fetchOne(client, id);
@@ -376,7 +407,7 @@ const listRemarks = async (req, res) => {
     if (!seen.rows[0]) return res.status(404).json({ success: false, message: 'Task not found' });
 
     const { rows } = await db.query(
-      `SELECT r.remark_id, r.remark_text, r.remark_created_at, r.remark_user_id, u.user_name AS remark_by, r.remark_id AS id, r.remark_text AS remark, r.remark_created_at AS created_at, r.remark_user_id AS user_id, r.remark_task_id AS task_id
+      `SELECT r.remark_id, r.remark_text, r.remark_reason, r.remark_created_at, r.remark_user_id, u.user_name AS remark_by, r.remark_id AS id, r.remark_text AS remark, r.remark_created_at AS created_at, r.remark_user_id AS user_id, r.remark_task_id AS task_id
          FROM task_remarks r JOIN users u ON u.user_id = r.remark_user_id
         WHERE r.remark_task_id = $1
         ORDER BY r.remark_created_at DESC, r.remark_id DESC`, [id]);
@@ -391,17 +422,25 @@ const addRemark = async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) return res.status(400).json({ success: false, message: 'Invalid task id' });
-    const text = parseRemark(req.body?.remark_text ?? req.body?.remark);
-    if (!text) return res.status(400).json({ success: false, message: 'remark_text must be 1 to 500 characters' });
+    const input = readRemarkInput(req.body);
+    if (input.error) return res.status(400).json({ success: false, message: input.error });
+    if (!input.text && !input.reason) {
+      return res.status(400).json({ success: false, message: 'Select a reason (remark_reason) or write a remark (remark_text, 1 to 500 characters)' });
+    }
 
     const out = await withTransaction(async (client) => {
-      await loadForChange(client, id, req.user);   // 404 unless the task is theirs; 409 if project archived
+      const current = await loadForChange(client, id, req.user);   // 404 unless the task is theirs; 409 if project archived
+      // On an overdue task that is not completed, the reason (dropdown) is required
+      if (current.deadline_passed && current.task_status !== 'Completed' && !input.reason) {
+        throw new HttpError(400, 'This task is past its deadline. Select a reason (remark_reason) for the delay');
+      }
+      const reason = input.reason ? await matchReason(client, input.reason) : null;
+      if (reason === 'Other' && !input.text) throw new HttpError(400, 'Please describe the reason in the remark when you choose "Other"');
+      const remarkId = await saveRemark(client, id, req.user.user_id, input.text, reason);
       const ins = await client.query(
-        `INSERT INTO task_remarks (remark_task_id, remark_user_id, remark_text)
-         VALUES ($1, $2, $3)
-         RETURNING remark_id AS id, remark_text AS remark, remark_created_at AS created_at, remark_user_id AS user_id, remark_task_id AS task_id`,
-        [id, req.user.user_id, text]);
-      await audit(client, req.user.user_id, 'REMARK', id, { remark_id: ins.rows[0].id });
+        `SELECT remark_id AS id, remark_text AS remark, remark_reason, remark_created_at AS created_at, remark_user_id AS user_id, remark_task_id AS task_id
+           FROM task_remarks WHERE remark_id = $1`, [remarkId]);
+      await audit(client, req.user.user_id, 'REMARK', id, { remark_id: remarkId, reason });
       return { remark: ins.rows[0], task: await fetchOne(client, id) };
     });
 

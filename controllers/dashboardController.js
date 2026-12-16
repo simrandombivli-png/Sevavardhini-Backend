@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { projectScope } = require('../utils/scope');
+const { loadDelayedTasks, reasonCounts } = require('../utils/delayed');
 const buildSummary = async (user) => {
 const ps = projectScope(user, 1);
 const ts = user.role === 'Coordinator'
@@ -25,15 +26,27 @@ const recent = await db.query(
 FROM projects p
 WHERE p.pro_is_archived = false AND ${ps.sql}
 ORDER BY p.pro_updated_at DESC LIMIT 5`, ps.params);
+// Completed projects (for the "Completed Projects" section). A coordinator sees only their projects.
+const done = await db.query(
+`SELECT p.pro_id, p.pro_title, p.pro_domain, p.pro_funder, p.pro_location,
+p.start_date::text AS start_date, p.end_date::text AS end_date, p.pro_updated_at,
+(SELECT COUNT(*)::int FROM tasks x WHERE x.project_id = p.pro_id) AS total_tasks,
+(SELECT COUNT(*)::int FROM tasks x WHERE x.project_id = p.pro_id AND x.task_status = 'Completed') AS completed_tasks
+FROM projects p
+WHERE p.pro_is_archived = false AND p.pro_status = 'Completed' AND ${ps.sql}
+ORDER BY p.pro_updated_at DESC LIMIT 20`, ps.params);
+const delayedRows = await loadDelayedTasks(user);
 const pr = proj.rows[0], tk = tasks.rows[0];
 return {
 projects: { total: pr.total, active: pr.ongoing, planning: pr.planning, completed: pr.completed },
 tasks: tk,
 recentUpdates: recent.rows,
+completedProjects: done.rows,
 charts: {
 projectsByStatus: [
 { label: 'Planning', count: pr.planning }, { label: 'Ongoing', count: pr.ongoing }, { label: 'Completed', count: pr.completed },
 ],
+delayedByReason: reasonCounts(delayedRows).map((r) => ({ label: r.reason, count: r.count })),
 tasksByStatus: [
 { label: 'Pending', count: tk.pending }, { label: 'In_Progress', count: tk.in_progress }, { label: 'Completed', count: tk.completed },
 ],

@@ -1,9 +1,12 @@
 const db = require('../config/db');
+const { isNone, cleanName, resolveName } = require('../utils/lookups');
 
 // Keep this list in sync with the CHECK constraint on projects.pro_status in the database.
 const STATUSES = ['Planning', 'Ongoing', 'Completed'];
-// Fields an Admin may change. A Project Manager may only change pro_status (see updateProject).
-const FIELDS = ['pro_title', 'pro_description', 'pro_domain', 'pro_status', 'start_date', 'end_date', 'pro_funder'];
+// Fields an Admin or a Project Manager (on their own project) may change.
+// Only an Admin may change the project manager (see updateProject).
+const FIELDS = ['pro_title', 'pro_description', 'pro_domain', 'pro_status', 'start_date', 'end_date',
+                'pro_funder', 'pro_location', 'pro_details'];
 
 // ---------- validation ----------
 const parseId = (v) => {
@@ -25,11 +28,49 @@ const parseProject = (b = {}, partial) => {
     if (!v || v.length > 150) errors.push('pro_title is required (max 150 characters)');
     data.pro_title = v;
   }
-  // CSR / funding company: required when creating; if sent on update it cannot be empty
-  if (!partial || has('pro_funder')) {
-    const v = typeof b.pro_funder === 'string' ? b.pro_funder.trim() : '';
-    if (!v || v.length > 150) errors.push('pro_funder (CSR / funding company) is required (max 150 characters)');
-    data.pro_funder = v;
+  // CSR / funding company: optional. Empty or "N/A" is saved as "NA". A name that is not in the
+  // dropdown list yet is added to it when the project is saved.
+  if (has('pro_funder')) {
+    if (b.pro_funder !== null && typeof b.pro_funder !== 'string') {
+      errors.push('pro_funder must be text');
+    } else {
+      const v = b.pro_funder === null ? '' : cleanName(b.pro_funder);
+      if (v.length > 150) errors.push('pro_funder must be at most 150 characters');
+      data.pro_funder = !v || isNone(v) ? 'NA' : v;
+    }
+  }
+  // Location is required when creating; if sent on update it cannot be empty
+  if (!partial || has('pro_location')) {
+    if (b.pro_location !== undefined && b.pro_location !== null && typeof b.pro_location !== 'string') {
+      errors.push('pro_location must be text');
+    } else {
+      const v = b.pro_location == null ? '' : cleanName(b.pro_location);
+      if (!v || v.length > 150) errors.push('pro_location is required (max 150 characters)');
+      data.pro_location = v;
+    }
+  }
+  if (has('pro_details')) {
+    if (b.pro_details !== null && typeof b.pro_details !== 'string') {
+      errors.push('pro_details must be text');
+    } else {
+      const v = b.pro_details === null ? '' : b.pro_details.trim();
+      if (v.length > 2000) errors.push('pro_details must be at most 2000 characters');
+      data.pro_details = v || null;
+    }
+  }
+  // Partnering organisations (optional, several allowed). [] or ["N/A"] means none.
+  if (has('partners')) {
+    const arr = b.partners;
+    if (!Array.isArray(arr) || arr.length > 30 || !arr.every((x) => typeof x === 'string' && cleanName(x).length <= 150)) {
+      errors.push('partners must be a list of organisation names (up to 30, each at most 150 characters)');
+    } else {
+      const seen = new Map();
+      for (const x of arr) {
+        const n = cleanName(x);
+        if (n && !isNone(n) && !seen.has(n.toLowerCase())) seen.set(n.toLowerCase(), n);
+      }
+      data.partners = [...seen.values()];
+    }
   }
   if (has('pro_description')) {
     if (b.pro_description !== null && typeof b.pro_description !== 'string') {
@@ -56,8 +97,8 @@ const parseProject = (b = {}, partial) => {
   if (data.start_date && data.end_date && data.end_date < data.start_date) {
     errors.push('end_date cannot be before start_date');
   }
-  // Admin-only fields (the route / handler checks who is allowed to send them)
-  if (!partial || has('pro_managed_by')) {
+  // The project manager: only an Admin chooses it (a Project Manager who creates a project is the manager)
+  if (has('pro_managed_by')) {
     const n = parseId(b.pro_managed_by);
     if (!n) errors.push('pro_managed_by must be the user id of a Project Manager');
     else data.pro_managed_by = n;
@@ -76,21 +117,25 @@ const parseProject = (b = {}, partial) => {
 // ---------- helpers ----------
 const PROJECT_SELECT = `
   SELECT p.pro_id, p.pro_title, p.pro_description, p.pro_domain, p.pro_status, p.pro_funder,
+         p.pro_location, p.pro_details,
          p.start_date::text AS start_date, p.end_date::text AS end_date,
          CASE WHEN p.start_date IS NOT NULL AND p.end_date IS NOT NULL
               THEN (p.end_date - p.start_date + 1) END AS duration_days,
          p.pro_managed_by, m.user_name AS manager_name,
          p.pro_created_at, p.pro_updated_at, p.pro_archived_at,
-         COALESCE(json_agg(json_build_object('user_id', c.user_id, 'user_name', c.user_name))
-                  FILTER (WHERE c.user_id IS NOT NULL), '[]') AS coordinators
+         COALESCE((SELECT json_agg(json_build_object('user_id', c.user_id, 'user_name', c.user_name)
+                                   ORDER BY c.user_name)
+                     FROM project_coordinators pc JOIN users c ON c.user_id = pc.coord_user_id
+                    WHERE pc.coord_project_id = p.pro_id), '[]') AS coordinators,
+         COALESCE((SELECT json_agg(json_build_object('partner_id', o.partner_id, 'partner_name', o.partner_name)
+                                   ORDER BY o.partner_name)
+                     FROM project_partners pp JOIN partner_organizations o ON o.partner_id = pp.pp_partner_id
+                    WHERE pp.pp_project_id = p.pro_id), '[]') AS partners
     FROM projects p
-    LEFT JOIN users m ON m.user_id = p.pro_managed_by
-    LEFT JOIN project_coordinators pc ON pc.coord_project_id = p.pro_id
-    LEFT JOIN users c ON c.user_id = pc.coord_user_id`;
+    LEFT JOIN users m ON m.user_id = p.pro_managed_by`;
 // Ongoing first, then Planning, Completed last; newest first inside each group
-const PROJECT_GROUP = ` GROUP BY p.pro_id, m.user_id
-  ORDER BY CASE p.pro_status WHEN 'Ongoing' THEN 0 WHEN 'Planning' THEN 1 ELSE 2 END, p.pro_created_at DESC`;
-const ARCHIVED_GROUP = ' GROUP BY p.pro_id, m.user_id ORDER BY p.pro_archived_at DESC';
+const PROJECT_GROUP = ` ORDER BY CASE p.pro_status WHEN 'Ongoing' THEN 0 WHEN 'Planning' THEN 1 ELSE 2 END, p.pro_created_at DESC`;
+const ARCHIVED_GROUP = ' ORDER BY p.pro_archived_at DESC';
 
 // Which (non-archived) projects the logged-in role may see. Pushes its parameter onto `params`.
 const scopeFor = (user, params) => {
@@ -138,6 +183,19 @@ const setCoordinators = async (client, projectId, ids) => {
   }
 };
 
+// Saves the project's partner list (names; new ones join the dropdown list). [] clears it.
+const setPartners = async (client, projectId, names, userId) => {
+  const ids = [];
+  for (const n of names) ids.push((await resolveName(client, 'partners', n, userId)).id);
+  await client.query('DELETE FROM project_partners WHERE pp_project_id = $1', [projectId]);
+  if (ids.length) {
+    await client.query(
+      `INSERT INTO project_partners (pp_project_id, pp_partner_id)
+       SELECT $1, unnest($2::int[]) ON CONFLICT DO NOTHING`,
+      [projectId, [...new Set(ids)]]);
+  }
+};
+
 const audit = (client, userId, action, entityId, details) =>
   client.query(
     `INSERT INTO audit_logs (log_user_id, log_action, log_entity_type, log_entity_id, log_details)
@@ -164,7 +222,27 @@ const listProjects = async (req, res) => {
     const params = [];
     let where = ' WHERE p.pro_is_archived = false' + scopeFor(req.user, params);
 
-    const { status, q } = req.query;
+    const { status, q, domain, funder, location, partner } = req.query;
+    const one = (v) => (typeof v === 'string' && v.trim() ? cleanName(v) : null);
+    if (one(domain)) { params.push(one(domain)); where += ` AND lower(p.pro_domain) = lower($${params.length})`; }
+    if (one(funder)) {
+      params.push(isNone(one(funder)) ? 'NA' : one(funder));
+      where += ` AND lower(p.pro_funder) = lower($${params.length})`;
+    }
+    if (one(location)) {
+      params.push(`%${one(location).replace(/[\\%_]/g, '\\$&')}%`);
+      where += ` AND p.pro_location ILIKE $${params.length}`;
+    }
+    // partner=<name> shows the projects that organisation is on; partner=NA shows projects with no partner
+    if (one(partner)) {
+      if (isNone(one(partner))) {
+        where += ' AND NOT EXISTS (SELECT 1 FROM project_partners z WHERE z.pp_project_id = p.pro_id)';
+      } else {
+        params.push(one(partner));
+        where += ` AND EXISTS (SELECT 1 FROM project_partners z JOIN partner_organizations zo ON zo.partner_id = z.pp_partner_id
+                                WHERE z.pp_project_id = p.pro_id AND lower(zo.partner_name) = lower($${params.length}))`;
+      }
+    }
     if (status) {
       if (!STATUSES.includes(status)) {
         return res.status(400).json({ success: false, message: 'Invalid status filter' });
@@ -175,7 +253,10 @@ const listProjects = async (req, res) => {
     if (q && String(q).trim()) {
       params.push(`%${String(q).trim().replace(/[\\%_]/g, '\\$&')}%`);
       const n = params.length;
-      where += ` AND (p.pro_title ILIKE $${n} OR p.pro_domain ILIKE $${n}
+      where += ` AND (p.pro_title ILIKE $${n} OR p.pro_domain ILIKE $${n} OR p.pro_funder ILIKE $${n}
+                 OR p.pro_location ILIKE $${n}
+                 OR EXISTS (SELECT 1 FROM project_partners z2 JOIN partner_organizations zo2 ON zo2.partner_id = z2.pp_partner_id
+                             WHERE z2.pp_project_id = p.pro_id AND zo2.partner_name ILIKE $${n})
                  OR EXISTS (SELECT 1 FROM project_coordinators y JOIN users yu ON yu.user_id = y.coord_user_id
                              WHERE y.coord_project_id = p.pro_id AND yu.user_name ILIKE $${n}))`;
     }
@@ -209,7 +290,7 @@ const listArchived = async (req, res) => {
   }
 };
 
-// Admin only: dropdown data for the "New project" / "Edit project" forms
+// Dropdown data for the "New project" / "Edit project" forms (coordinators: Admin and Project Manager; managers: Admin)
 const listCoordinators = async (req, res) => {
   try {
     const r = await db.query(
@@ -234,9 +315,18 @@ const listManagers = async (req, res) => {
   }
 };
 
-// Admin only. The Admin picks the Project Manager and the coordinators.
+// Admin or Project Manager. An Admin picks the Project Manager. When a Project Manager creates a
+// project, they are its manager automatically. Either can pick the coordinators (Project Officers).
 const createProject = async (req, res) => {
   const { errors, data } = parseProject(req.body, false);
+  const isAdmin = req.user.role === 'Admin';
+  if (isAdmin) {
+    if (!data.pro_managed_by) errors.push('pro_managed_by must be the user id of a Project Manager');
+  } else if (data.pro_managed_by && data.pro_managed_by !== req.user.user_id) {
+    return res.status(403).json({ success: false, message: 'A Project Manager can only create projects for themselves' });
+  } else {
+    data.pro_managed_by = req.user.user_id;
+  }
   if (errors.length) return res.status(400).json({ success: false, message: 'Validation failed', errors });
   const coordinatorIds = data.coordinator_ids || [];
 
@@ -252,16 +342,22 @@ const createProject = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Every coordinator must be an active user with the Coordinator role' });
     }
 
+    // Domain and CSR company: reuse the one in the list, or add it if it is new
+    const domain = await resolveName(client, 'domains', data.pro_domain || 'General', req.user.user_id);
+    const funder = await resolveName(client, 'funders', data.pro_funder || 'NA', req.user.user_id);
+
     const ins = await client.query(
       `INSERT INTO projects (pro_title, pro_description, pro_domain, pro_status,
-                             start_date, end_date, pro_managed_by, pro_funder)
-       VALUES ($1, $2, COALESCE($3, 'General'), COALESCE($4, 'Planning'), $5, $6, $7, $8)
+                             start_date, end_date, pro_managed_by, pro_funder, pro_location, pro_details)
+       VALUES ($1, $2, $3, COALESCE($4, 'Planning'), $5, $6, $7, $8, $9, $10)
        RETURNING pro_id`,
-      [data.pro_title, data.pro_description ?? null, data.pro_domain ?? null, data.pro_status ?? null,
-       data.start_date ?? null, data.end_date ?? null, data.pro_managed_by, data.pro_funder ?? null]
+      [data.pro_title, data.pro_description ?? null, domain.name, data.pro_status ?? null,
+       data.start_date ?? null, data.end_date ?? null, data.pro_managed_by, funder.name,
+       data.pro_location ?? null, data.pro_details ?? null]
     );
     const id = ins.rows[0].pro_id;
     await setCoordinators(client, id, coordinatorIds);
+    await setPartners(client, id, data.partners || [], req.user.user_id);
     await audit(client, req.user.user_id, 'CREATE', id, { pro_title: data.pro_title });
     await client.query('COMMIT');
 
@@ -274,22 +370,16 @@ const createProject = async (req, res) => {
   }
 };
 
-// Admin: any project, all details, and may change the manager and coordinators.
-// Project Manager: only their own project, and ONLY the status.
+// Admin: any project, every detail, and may change the manager.
+// Project Manager: every detail of their own projects (not the manager).
 const updateProject = async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ success: false, message: 'Invalid project id' });
 
   const isAdmin = req.user.role === 'Admin';
   const body = req.body || {};
-  if (!isAdmin) {
-    const others = Object.keys(body).filter((k) => k !== 'pro_status');
-    if (others.length) {
-      return res.status(403).json({
-        success: false,
-        message: 'Project Managers can only change the project status. Only an Admin can edit project details',
-      });
-    }
+  if (!isAdmin && body.pro_managed_by !== undefined) {
+    return res.status(403).json({ success: false, message: 'Only an Admin can change the project manager' });
   }
 
   const { errors, data } = parseProject(body, true);
@@ -297,12 +387,17 @@ const updateProject = async (req, res) => {
 
   const sets = [];
   const params = [];
-  const allowed = isAdmin ? [...FIELDS, 'pro_managed_by'] : ['pro_status']; // fixed whitelist, so column names are safe
+  const hasLookupChange = data.pro_domain !== undefined || data.pro_funder !== undefined;
+  const allowed = isAdmin ? [...FIELDS, 'pro_managed_by'] : FIELDS; // fixed whitelist, so column names are safe
   for (const f of allowed) {
-    if (f in data) { params.push(data[f]); sets.push(`${f} = $${params.length}`); }
+    if (f in data && f !== 'pro_domain' && f !== 'pro_funder') { params.push(data[f]); sets.push(`${f} = $${params.length}`); }
   }
-  if (!sets.length && !data.coordinator_ids) {
+  const lookupIdx = {};            // domain / funder are added after the name is matched to the list
+  if (!sets.length && !data.coordinator_ids && !data.partners && !hasLookupChange) {
     return res.status(400).json({ success: false, message: 'Nothing to update' });
+  }
+  for (const f of ['pro_domain', 'pro_funder']) {
+    if (data[f] !== undefined) { params.push(null); lookupIdx[f] = params.length; sets.push(`${f} = $${params.length}`); }
   }
   sets.push('pro_updated_at = NOW()');
   params.push(id);
@@ -324,6 +419,9 @@ const updateProject = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Every coordinator must be an active user with the Coordinator role' });
     }
 
+    if (lookupIdx.pro_domain) params[lookupIdx.pro_domain - 1] = (await resolveName(client, 'domains', data.pro_domain, req.user.user_id)).name;
+    if (lookupIdx.pro_funder) params[lookupIdx.pro_funder - 1] = (await resolveName(client, 'funders', data.pro_funder, req.user.user_id)).name;
+
     const upd = await client.query(
       `UPDATE projects SET ${sets.join(', ')} WHERE ${where} RETURNING pro_id`,
       params
@@ -333,6 +431,7 @@ const updateProject = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Project not found' });
     }
     if (data.coordinator_ids) await setCoordinators(client, id, data.coordinator_ids);
+    if (data.partners) await setPartners(client, id, data.partners, req.user.user_id);
 
     await audit(client, req.user.user_id, 'UPDATE', id, { changed: Object.keys(data) });
     await client.query('COMMIT');
@@ -346,10 +445,12 @@ const updateProject = async (req, res) => {
   }
 };
 
-// Admin only. "Delete" = archive, so tasks and reports keep their parent project.
+// Admin: any project. Project Manager: their own projects. "Delete" = archive, so tasks and reports
+// keep their parent project. Only an Admin can see archived projects and restore them.
 const archiveProject = async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ success: false, message: 'Invalid project id' });
+  const ownerOnly = req.user.role === 'Project_Manager';
 
   const client = await db.pool.connect();
   try {
@@ -357,7 +458,7 @@ const archiveProject = async (req, res) => {
     const r = await client.query(
       `UPDATE projects
           SET pro_is_archived = true, pro_archived_at = NOW(), pro_archived_by = $2, pro_updated_at = NOW()
-        WHERE pro_id = $1 AND pro_is_archived = false
+        WHERE pro_id = $1 AND pro_is_archived = false${ownerOnly ? ' AND pro_managed_by = $2' : ''}
         RETURNING pro_id`,
       [id, req.user.user_id]
     );

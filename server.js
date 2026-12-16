@@ -13,6 +13,7 @@ const projectRoutes = require('./routes/projectRoutes');
 const taskRoutes = require('./routes/taskRoutes');
 const progressRoutes = require('./routes/progressRoutes');
 const reportRoutes = require('./routes/reportRoutes');
+const lookupRoutes = require('./routes/lookupRoutes');
 
 const app = express();
 const allowedOrigins = process.env.FRONTEND_URL.split(',').map((s) => s.trim());
@@ -34,6 +35,7 @@ app.get('/health', async (req, res) => {
 app.use('/api/tasks', taskRoutes);
 app.use('/api/progress', progressRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/lookups', lookupRoutes);
 
 
 // Start Server
