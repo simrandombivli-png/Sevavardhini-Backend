@@ -1,6 +1,7 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
+const { hashToken } = require('../utils/invites');
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10); // top of file
 
 
@@ -100,4 +101,66 @@ const changePassword = async (req, res) => {
     res.status(500).json({ success: false, message: 'Internal server error' });
   }
 };
-module.exports = { login, getMe, changePassword  };
+
+// ---- Registration: the user opens the link the Admin shared and sets their own password ----
+const LINK_BAD = 'This link is invalid or has expired. Ask your Admin for a new one';
+const tokenOf = (v) => (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) ? v : null);
+
+// GET /api/auth/invite/:token  (no login needed) -> lets the "set password" page greet the user
+const getInvite = async (req, res) => {
+  try {
+    const t = tokenOf(req.params.token);
+    const r = t && await db.query(
+      `SELECT u.user_name, u.email, u.role, u.password IS NULL AS is_new_account, i.invite_expires_at
+         FROM user_invites i JOIN users u ON u.user_id = i.invite_user_id
+        WHERE i.invite_token_hash = $1 AND i.invite_used_at IS NULL
+          AND i.invite_expires_at > NOW() AND u.user_is_active = true`, [hashToken(t)]);
+    if (!r || !r.rows[0]) return res.status(404).json({ success: false, message: LINK_BAD });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, invite: { ...r.rows[0], expires_at: r.rows[0].invite_expires_at, invite_expires_at: undefined } });
+  } catch (error) {
+    console.error('Get Invite Error:', error);
+    res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+};
+
+// POST /api/auth/set-password  { token, password }  (no login needed). The link works once.
+const setPassword = async (req, res) => {
+  const t = tokenOf(req.body?.token);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!t) return res.status(400).json({ success: false, message: LINK_BAD });
+  if (password.length < 8 || password.length > 16) {
+    return res.status(400).json({ success: false, message: 'Password must be 8 to 16 characters long' });
+  }
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await client.query(
+      `SELECT i.invite_id, u.user_id, u.email
+         FROM user_invites i JOIN users u ON u.user_id = i.invite_user_id
+        WHERE i.invite_token_hash = $1 AND i.invite_used_at IS NULL
+          AND i.invite_expires_at > NOW() AND u.user_is_active = true
+        FOR UPDATE OF i`, [hashToken(t)]);
+    if (!r.rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: LINK_BAD }); }
+    const { invite_id, user_id } = r.rows[0];
+    const hashed = await bcrypt.hash(password, 10);
+    await client.query('UPDATE users SET password = $1, user_updated_at = NOW() WHERE user_id = $2', [hashed, user_id]);
+    await client.query('UPDATE user_invites SET invite_used_at = NOW() WHERE invite_id = $1', [invite_id]);
+    await client.query(  // any other unused link for this user stops working too
+      `UPDATE user_invites SET invite_expires_at = NOW()
+        WHERE invite_user_id = $1 AND invite_used_at IS NULL AND invite_expires_at > NOW()`, [user_id]);
+    await client.query(
+      `INSERT INTO audit_logs (log_user_id, log_action, log_entity_type, log_entity_id, log_details)
+       VALUES ($1, 'SET_PASSWORD', 'user', $1, '{}')`, [user_id]);
+    await client.query('COMMIT');
+    res.json({ success: true, message: 'Password set. You can now log in' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Set Password Error:', error);
+    res.status(500).json({ success: false, message: 'Internal server error' });
+  } finally {
+    client.release();
+  }
+};
+
+module.exports = { login, getMe, changePassword, getInvite, setPassword };
