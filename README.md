@@ -158,4 +158,4 @@ supabase/            Database schema files
 
 ## Ownership and licence
 
-_To be completed: state who owns this code (the NGO, the college, the team) and under what licence it is shared. A public repository without a licence is not open source by default._
+Belongs to Team Niriksak, FCRIT,Vashi and Sevavardhini NGO.
