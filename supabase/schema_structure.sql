@@ -11,6 +11,10 @@ CREATE TABLE public.users (
   user_updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
   user_is_active boolean NOT NULL DEFAULT true,
   user_created_by integer,
+  joined_date date DEFAULT CURRENT_DATE,
+  gender character varying CHECK (gender::text = ANY (ARRAY['male'::character varying, 'female'::character varying, 'other'::character varying]::text[])),
+  employment_type character varying NOT NULL DEFAULT 'permanent'::character varying CHECK (employment_type::text = ANY (ARRAY['permanent'::character varying, 'probation'::character varying, 'contract'::character varying]::text[])),
+  contract_working_days integer DEFAULT 0,
   CONSTRAINT users_pkey PRIMARY KEY (user_id),
   CONSTRAINT users_user_created_by_fkey FOREIGN KEY (user_created_by) REFERENCES public.users(user_id)
 );
@@ -131,4 +135,26 @@ CREATE TABLE public.delay_reasons (
   reason_is_active boolean NOT NULL DEFAULT true,
   reason_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT delay_reasons_pkey PRIMARY KEY (reason_id)
+);
+CREATE TABLE public.leave_requests (
+  leave_id integer GENERATED ALWAYS AS IDENTITY NOT NULL,
+  user_id integer NOT NULL,
+  leave_type character varying NOT NULL CHECK (leave_type::text = ANY (ARRAY['Casual Leave'::character varying, 'Sick Leave'::character varying, 'Earned Leave'::character varying, 'Short Leave'::character varying, 'Maternity Leave'::character varying, 'Paternity Leave'::character varying, 'Unpaid Leave'::character varying]::text[])),
+  from_date date NOT NULL,
+  to_date date NOT NULL,
+  duration numeric NOT NULL CHECK (duration > 0::numeric),
+  is_half_day boolean NOT NULL DEFAULT false,
+  half_day_session character varying CHECK (half_day_session IS NULL OR (half_day_session::text = ANY (ARRAY['First Half'::character varying, 'Second Half'::character varying]::text[]))),
+  is_pre_sanctioned boolean NOT NULL DEFAULT true,
+  has_medical_cert boolean NOT NULL DEFAULT false,
+  child_birth_date date,
+  reason text NOT NULL CHECK (char_length(reason) >= 1 AND char_length(reason) <= 1000),
+  status character varying NOT NULL DEFAULT 'Pending'::character varying CHECK (status::text = ANY (ARRAY['Pending'::character varying, 'Approved'::character varying, 'Rejected'::character varying]::text[])),
+  reviewed_by integer,
+  reviewed_at timestamp with time zone,
+  created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT leave_requests_pkey PRIMARY KEY (leave_id),
+  CONSTRAINT leave_requests_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(user_id),
+  CONSTRAINT leave_requests_reviewed_by_fkey FOREIGN KEY (reviewed_by) REFERENCES public.users(user_id)
 );
