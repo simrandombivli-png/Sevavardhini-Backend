@@ -17,7 +17,8 @@ const login = async (req, res) => {
     }
 
     const { rows } = await db.query(
-      `SELECT user_id, user_name, email, role, password, user_is_active
+      `SELECT user_id, user_name, email, role, password, user_is_active,
+              (to_jsonb(users) - 'password') AS profile
          FROM users WHERE lower(email) = $1`, [email]);
     const user = rows[0];
 
@@ -30,6 +31,7 @@ const login = async (req, res) => {
     const token = jwt.sign({ user_id: user.user_id }, process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '8h', algorithm: 'HS256' });
 
+    const profile = user.profile || {};
     res.status(200).json({
       success: true,
       message: 'Login successful',
@@ -38,7 +40,11 @@ const login = async (req, res) => {
         user_id: user.user_id,
         user_name: user.user_name,
         email: user.email,
-        role: user.role
+        role: user.role,
+        joined_date: profile.joined_date ? String(profile.joined_date).slice(0, 10) : (profile.user_created_at ? String(profile.user_created_at).slice(0, 10) : null),
+        gender: profile.gender ?? null,
+        employment_type: profile.employment_type ?? 'permanent',
+        contract_working_days: profile.contract_working_days ?? 0
       }
     });
   } catch (error) {
@@ -53,7 +59,9 @@ const login = async (req, res) => {
 const getMe = async (req, res) => {
   try {
     const result = await db.query(
-      'SELECT user_id, user_name, email, role, user_created_at FROM users WHERE user_id = $1',
+      `SELECT user_id, user_name, email, role, user_created_at,
+              (to_jsonb(users) - 'password') AS profile
+         FROM users WHERE user_id = $1`,
       [req.user.user_id]
     );
 
@@ -61,7 +69,22 @@ const getMe = async (req, res) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    res.status(200).json({ success: true, user: result.rows[0] });
+    const row = result.rows[0];
+    const profile = row.profile || {};
+    res.status(200).json({
+      success: true,
+      user: {
+        user_id: row.user_id,
+        user_name: row.user_name,
+        email: row.email,
+        role: row.role,
+        user_created_at: row.user_created_at,
+        joined_date: profile.joined_date ? String(profile.joined_date).slice(0, 10) : (profile.user_created_at ? String(profile.user_created_at).slice(0, 10) : null),
+        gender: profile.gender ?? null,
+        employment_type: profile.employment_type ?? 'permanent',
+        contract_working_days: profile.contract_working_days ?? 0,
+      }
+    });
   } catch (error) {
     console.error('GetMe Error:', error);
     res.status(500).json({ success: false, message: 'Internal server error' });

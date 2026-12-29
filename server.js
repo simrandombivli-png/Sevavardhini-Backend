@@ -15,6 +15,7 @@ const progressRoutes = require('./routes/progressRoutes');
 const reportRoutes = require('./routes/reportRoutes');
 const lookupRoutes = require('./routes/lookupRoutes');
 const userRoutes = require('./routes/userRoutes');
+const leaveRoutes = require('./routes/leaveRoutes');
 
 const app = express();
 const allowedOrigins = process.env.FRONTEND_URL.split(',').map((s) => s.trim());
@@ -38,6 +39,7 @@ app.use('/api/progress', progressRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/lookups', lookupRoutes);
 app.use('/api/users', userRoutes);
+app.use('/api/leaves', leaveRoutes);
 
 
 // Start Server
