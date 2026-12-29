@@ -1,6 +1,6 @@
 # Sevavardhini Backend
 
-REST API for the Sevavardhini NGO project-management web app. It handles login and user accounts, projects, tasks and remarks, progress tracking, a dashboard, and reports (JSON or CSV).
+REST API for the Sevavardhini NGO project-management web app. It handles login and user accounts, projects, tasks and remarks, progress tracking, leave management, a dashboard, and reports (JSON or CSV).
 
 - **Runtime:** Node.js (CommonJS), Express 5
 - **Database:** PostgreSQL (hosted on Supabase), accessed directly with `pg`
@@ -39,19 +39,8 @@ Set these in `.env` locally, and in your hosting dashboard (for example Render) 
 ## Database setup
 
 1. Create a Supabase project and copy its **Session pooler** connection string into `DATABASE_URL`.
-2. In the Supabase **SQL Editor**, create the tables by running `supabase/schema_runnable.sql`.
-   `supabase/schema_structure.sql` is a reference export of the same schema ("context only") and is not meant to be run.
-3. Add the lookup rows the app needs:
-
-   ```sql
-   -- Defaults used by new projects (required)
-   INSERT INTO domains (domain_name) VALUES ('General') ON CONFLICT DO NOTHING;
-   INSERT INTO funders (funder_name) VALUES ('NA') ON CONFLICT DO NOTHING;
-
-   -- Reasons a coordinator can pick for a delayed task. "Other" must exist (it requires a written note).
-   -- Add the NGO's own reasons here too.
-   INSERT INTO delay_reasons (reason_name) VALUES ('Other') ON CONFLICT DO NOTHING;
-   ```
+2. In the Supabase **SQL Editor**, run `supabase/schema_runnable.sql`. It creates all the tables and adds the required lookup rows (domain `General`, funder `NA`, delay reason `Other`). It is safe to run again, and it adds the leave table and user columns to an older database. `supabase/schema_structure.sql` is a reference export and is not meant to be run.
+3. Add your organisation's own delay reasons to `delay_reasons` if you need more than `Other` (which requires a written note).
 
 4. Create the first Admin (there is no sign-up page; later users are added by an Admin):
 
@@ -72,9 +61,9 @@ Set these in `.env` locally, and in your hosting dashboard (for example Render) 
 
 | Role | Can do |
 | --- | --- |
-| `Admin` | Everything: manage users, see all projects and tasks, edit any project, view archived projects, reports. |
-| `Project_Manager` | See and manage their own projects and those projects' tasks; reports for their projects. |
-| `Coordinator` | See projects they are assigned to; update the status of their own tasks and add remarks. No reports. |
+| `Admin` | Everything: manage users, see all projects and tasks, edit any project, view archived projects, reports, review leave. |
+| `Project_Manager` | See and manage their own projects and those projects' tasks; reports for their projects; review leave requests from all users. |
+| `Coordinator` | See projects they are assigned to; update the status of their own tasks and add remarks; apply for leave. No reports. |
 
 ## API overview
 
@@ -127,6 +116,21 @@ Common status codes: `400` invalid input, `401` missing/invalid token or login, 
 | `GET /lookups` | Any | Dropdown values: domains, funders, partners, delay reasons. |
 | `POST /lookups/:type` | Admin, PM | Add a value; `type` is `domains`, `funders` or `partners`. |
 
+### Leave
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /leaves?status=` | Any | Admin and PM see all requests; a Coordinator sees their own. `status`: `Pending`, `Approved`, `Rejected`. |
+| `GET /leaves/balances` | Any | Your own leave balances. |
+| `POST /leaves` | Any | Apply. Body: `leave_type`, `from_date`, `to_date`, `reason`; optional `is_half_day`, `half_day_session` (`First Half` or `Second Half`), `is_pre_sanctioned` (default `true`), `has_medical_cert`, `child_birth_date`. |
+| `PATCH /leaves/:id/status` | Admin, PM | Body `status`: `Approved` or `Rejected`. Only pending requests. |
+| `DELETE /leaves/:id` | Owner or Admin | Cancel a pending request. |
+
+Leave types: `Casual Leave`, `Sick Leave`, `Earned Leave`, `Short Leave`, `Maternity Leave`, `Paternity Leave`, `Unpaid Leave`.
+
+The rules are in `utils/leavePolicy.js`. Annual quotas are 7 casual, 15 sick and 15 earned days (pro-rated in the joining year). Probation lasts 6 months. Short leave is limited to 2 a month, maternity leave is 26 weeks and paternity leave 5 days.
+
+Balances depend on `joined_date`, `gender`, `employment_type` and `contract_working_days` in the `users` table. The API cannot set these yet, so edit them in the database. The public holiday list is hard-coded for 2026 and needs updating each year.
+
 ### Reports (Admin, Project Manager)
 `GET /reports/` followed by `project-summary`, `completed-projects`, `task-status`, `priority`, `by-domain`, `funders`, `partners`, `delay-reasons` or `monthly-activity`. Add `?format=csv` to download a CSV file. Most reports accept `status`, `priority`, `from` and `to` (`YYYY-MM-DD`) filters.
 
@@ -138,7 +142,7 @@ config/db.js         PostgreSQL connection pool
 middleware/          authenticateToken, authorizeRoles
 routes/              URL to controller mapping, with role rules
 controllers/         Request handling and validation
-utils/               Role scope, invites, lookups, delayed-task helpers
+utils/               Role scope, invites, lookups, delayed-task and leave-policy helpers
 supabase/            Database schema files
 ```
 
