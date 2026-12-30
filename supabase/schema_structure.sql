@@ -158,3 +158,14 @@ CREATE TABLE public.leave_requests (
   CONSTRAINT leave_requests_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(user_id),
   CONSTRAINT leave_requests_reviewed_by_fkey FOREIGN KEY (reviewed_by) REFERENCES public.users(user_id)
 );
+CREATE TABLE public.task_photos (
+  photo_task_id integer NOT NULL,
+  photo_user_id integer NOT NULL,
+  photo_data bytea NOT NULL,
+  latitude double precision CHECK (latitude >= '-90'::integer::double precision AND latitude <= 90::double precision),
+  longitude double precision CHECK (longitude >= '-180'::integer::double precision AND longitude <= 180::double precision),
+  captured_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT task_photos_pkey PRIMARY KEY (photo_task_id),
+  CONSTRAINT task_photos_photo_task_id_fkey FOREIGN KEY (photo_task_id) REFERENCES public.tasks(task_id),
+  CONSTRAINT task_photos_photo_user_id_fkey FOREIGN KEY (photo_user_id) REFERENCES public.users(user_id)
+);
