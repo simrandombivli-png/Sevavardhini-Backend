@@ -73,6 +73,8 @@ const TASK_SELECT = `
          t.task_created_at, t.task_updated_at,
          ${OVERDUE} AS is_overdue,
          (${OVERDUE} AND NOT ${HAS_LATE_REMARK}) AS remark_required,
+         EXISTS (SELECT 1 FROM task_photos ph WHERE ph.photo_task_id = t.task_id) AS has_photo,
+         EXISTS (SELECT 1 FROM task_photos ph WHERE ph.photo_task_id = t.task_id AND ph.latitude IS NOT NULL) AS photo_has_gps,
          (SELECT COUNT(*)::int FROM task_remarks r1 WHERE r1.remark_task_id = t.task_id) AS remark_count,
          (SELECT r2.remark_text FROM task_remarks r2 WHERE r2.remark_task_id = t.task_id
            ORDER BY r2.remark_created_at DESC, r2.remark_id DESC LIMIT 1) AS latest_remark,
@@ -493,4 +495,67 @@ const listAssignees = async (req, res) => {
   }
 };
 
-module.exports = { listTasks, getTask, createTask, updateTask, updateStatus, deleteTask, listAssignees, listRemarks, addRemark };
+// ---------- field photo + geotag ----------
+const toPhoto = (r) => ({
+  image: `data:image/jpeg;base64,${r.photo_data.toString('base64')}`,
+  latitude: r.latitude,
+  longitude: r.longitude,
+  captured_at: r.captured_at,
+});
+
+// GET /api/tasks/:id/photo   (anyone who can see the task)
+const getPhoto = async (req, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ success: false, message: 'Invalid task id' });
+    const vis = visibility(req.user, 2);
+    const seen = await db.query(
+      `SELECT 1 FROM tasks t JOIN projects p ON p.pro_id = t.project_id WHERE t.task_id = $1 AND ${vis.sql}`,
+      [id, ...vis.params]);
+    if (!seen.rows[0]) return res.status(404).json({ success: false, message: 'Task not found' });
+    const { rows } = await db.query('SELECT * FROM task_photos WHERE photo_task_id = $1', [id]);
+    res.json({ success: true, photo: rows[0] ? toPhoto(rows[0]) : null });
+  } catch (error) {
+    handleError(res, error, 'Get Photo Error:');
+  }
+};
+
+// POST /api/tasks/:id/photo   (the Coordinator the task is assigned to). Replaces any earlier photo.
+const savePhoto = async (req, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ success: false, message: 'Invalid task id' });
+
+    const { image, latitude = null, longitude = null } = req.body || {};
+    const prefix = 'data:image/jpeg;base64,';
+    const data = typeof image === 'string' && image.startsWith(prefix)
+      ? Buffer.from(image.slice(prefix.length), 'base64') : null;
+    if (!data || data[0] !== 0xff || data[1] !== 0xd8 || data.length > 2 * 1024 * 1024) {
+      return res.status(400).json({ success: false, message: 'Photo must be a JPEG under 2 MB' });
+    }
+    const inRange = (v, max) => typeof v === 'number' && Math.abs(v) <= max;
+    const noGps = latitude === null && longitude === null;
+    if (!noGps && !(inRange(latitude, 90) && inRange(longitude, 180))) {
+      return res.status(400).json({ success: false, message: 'Invalid GPS location' });
+    }
+
+    const photo = await withTransaction(async (client) => {
+      await loadForChange(client, id, req.user);
+      const { rows } = await client.query(
+        `INSERT INTO task_photos (photo_task_id, photo_user_id, photo_data, latitude, longitude)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (photo_task_id) DO UPDATE SET photo_user_id = $2, photo_data = $3,
+           latitude = $4, longitude = $5, captured_at = NOW()
+         RETURNING *`,
+        [id, req.user.user_id, data, latitude, longitude]);
+      await audit(client, req.user.user_id, 'UPDATE', id, { changed: ['photo'] });
+      return toPhoto(rows[0]);
+    });
+
+    res.status(201).json({ success: true, message: 'Photo saved', photo });
+  } catch (error) {
+    handleError(res, error, 'Save Photo Error:');
+  }
+};
+
+module.exports = { getPhoto, savePhoto, listTasks, getTask, createTask, updateTask, updateStatus, deleteTask, listAssignees, listRemarks, addRemark };

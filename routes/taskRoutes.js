@@ -10,6 +10,8 @@ router.get('/project/:projectId/coordinators', authorizeRoles('Admin', 'Project_
 
 router.get('/', c.listTasks);                 // each role sees only its own scope
 router.get('/:id', c.getTask);
+router.get('/:id/photo', c.getPhoto);
+router.post('/:id/photo', authorizeRoles('Coordinator'), express.json({ limit: '3mb' }), c.savePhoto);
 router.post('/', authorizeRoles('Admin', 'Project_Manager'), c.createTask);
 router.get('/:id/remarks', c.listRemarks);                                  // anyone who can see the task
 router.post('/:id/remarks', authorizeRoles('Coordinator'), c.addRemark);    // only the assigned coordinator

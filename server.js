@@ -24,7 +24,10 @@ app.set('trust proxy', 1);
 // Middlewares
 app.use(helmet());
 app.use(cors({ origin: allowedOrigins.includes('*') ? true : allowedOrigins }));
-app.use(express.json({ limit: '10kb' }));
+// Photo uploads are larger: their parser is in taskRoutes, after the login check
+const smallJson = express.json({ limit: '10kb' });
+app.use((req, res, next) =>
+  /^\/api\/tasks\/\d+\/photo\/?$/i.test(req.path) ? next() : smallJson(req, res, next));
 
 // Mount Authentication Routes
 app.use('/api/auth', authRoutes);
@@ -47,6 +50,7 @@ const PORT = process.env.PORT || 5000;
 app.use((req, res) => res.status(404).json({ success: false, message: 'Route not found' }));
 app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ success: false, message: 'Invalid JSON' });
+  if (err.type === 'entity.too.large') return res.status(413).json({ success: false, message: 'Upload is too large' });
   console.error(err);
   res.status(500).json({ success: false, message: 'Internal server error' });
 });
